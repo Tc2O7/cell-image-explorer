@@ -27,17 +27,22 @@ from shutil import copyfile
 import keras
 import io
 import zipfile
-# The public version uses synthetic images and small demo models.
 BASE_DIR = Path(__file__).resolve().parent
-DEMO_MODE = os.environ.get("CELL_EXPLORER_MODE", "demo").lower() != "original"
+default_mode = "original" if (BASE_DIR / "coursework_assets.zip").exists() or (BASE_DIR / "models").is_dir() else "demo"
+DEMO_MODE = os.environ.get("CELL_EXPLORER_MODE", default_mode).lower() != "original"
 ASSET_DIR = BASE_DIR
 if DEMO_MODE:
-    demo_tmp = tempfile.TemporaryDirectory(prefix="cell-demo-")
+    assets_tmp = tempfile.TemporaryDirectory(prefix="cell-demo-")
     with zipfile.ZipFile(BASE_DIR / "demo_assets.zip") as z:
-        z.extractall(demo_tmp.name)
-    ASSET_DIR = Path(demo_tmp.name)
+        z.extractall(assets_tmp.name)
+    ASSET_DIR = Path(assets_tmp.name)
     LABEL_MAP = {0: "Sparse pattern", 1: "Clustered pattern", 2: "Ring pattern"}
 else:
+    if not (BASE_DIR / "models").is_dir():
+        assets_tmp = tempfile.TemporaryDirectory(prefix="cell-coursework-")
+        with zipfile.ZipFile(BASE_DIR / "coursework_assets.zip") as z:
+            z.extractall(assets_tmp.name)
+        ASSET_DIR = Path(assets_tmp.name)
     LABEL_MAP = {0: "Immune Cell", 1: "Invasive Tumour", 2: "DCIS"}
 
 sample_paths = [str(ASSET_DIR / "static" / name) for name in
@@ -46,7 +51,7 @@ sample_paths = [str(ASSET_DIR / "static" / name) for name in
 
 @lru_cache(maxsize=10)
 def load_project_model(path):
-    return keras.models.load_model(path, compile=False)
+    return keras.models.load_model(path, compile=False, safe_mode=True)
 
 def hog_model_input(img_rgb):
     from skimage.feature import hog
@@ -113,7 +118,8 @@ app_ui = ui.page_navbar(
             ui.tags.div(
                 ui.h2("Welcome to"),
                 ui.h2("Cell Image Preprocessing & Classification Explorer"),
-                ui.tags.div("Demo version: synthetic images and locally trained CNNs.", class_="alert alert-info") if DEMO_MODE else None,
+                ui.tags.div("Synthetic demo with small CNNs." if DEMO_MODE else "DATA3888 coursework models with a public histology example.", class_="alert alert-info"),
+                None if DEMO_MODE else ui.tags.p("Example image: ", ui.tags.a("Mikael Häggström, Wikimedia Commons (CC0)", href="https://commons.wikimedia.org/wiki/File:Histopathology_of_invasive_ductal_carcinoma,_high_magnification.jpg", target="_blank", rel="noopener"), style="font-size: 0.9rem;"),
                 ui.tags.div(
                     ui.markdown(
                         "This interactive app demonstrates how various preprocessing techniques affect the performance of deep learning models in cell image classification tasks."
@@ -131,7 +137,7 @@ app_ui = ui.page_navbar(
                         ),
                         ui.tags.div(
                             ui.markdown(
-                                "Users can also visualize the model's prediction rationale using **saliency maps**."
+                                "Use **saliency maps** and **Grad-CAM** to explore regions that influence the prediction."
                             ),
                             style="font-size: 1.05rem;"
                         )
@@ -311,7 +317,7 @@ app_ui = ui.page_navbar(
                         ),
                         ui.card(
                             ui.card_header("Step 4"),
-                            ui.markdown("Select how to **display images**: Original, Processed, or Saliency Map.")
+                            ui.markdown("Select how to display images: Original, Processed, Saliency Map or Grad-CAM.")
                         ),
                         col_widths=[3, 3, 3, 3]
                     ),
@@ -354,14 +360,15 @@ app_ui = ui.page_navbar(
                 ),
                 ui.input_action_button("predict", "Predict", class_="btn btn-primary"),
                 ui.tags.small("Each model was trained on images preprocessed with the corresponding method."),
-                ui.tags.div("Demo models recognise artificial patterns, not medical conditions.", class_="alert alert-warning mt-2") if DEMO_MODE else None,
+                ui.tags.div("Demo models recognise artificial patterns, not medical conditions." if DEMO_MODE else "Coursework models for research demonstration, not diagnosis.", class_="alert alert-warning mt-2"),
                 ui.tags.hr(),
                 ui.tags.h5("Display option", style="font-size: 1.25rem; margin-bottom: 0.4rem;"),
                 ui.input_radio_buttons("prediction_display_choice", "",
-                                       ["Original Image", "Processed", "Saliency Map"]),
+                                       ["Original Image", "Processed", "Saliency Map", "Grad-CAM"]),
+                ui.tags.small("Saliency shows input sensitivity. Grad-CAM highlights contributing image regions."),
                 ui.tags.hr(),
                 ui.download_button("download_predictions", "Download Results", class_="btn btn-secondary"),
-                ui.download_button("download_saliency_maps", "Download Saliency", class_="btn btn-secondary")
+                ui.download_button("download_saliency_maps", "Download Maps", class_="btn btn-secondary")
 
             ),
             ui.tags.div(
@@ -396,7 +403,7 @@ def server(input, output, session):
 
     processed_augmented_images = {}
 
-    predict_selected_paths = reactive.Value(sample_paths.copy() if DEMO_MODE else [])
+    predict_selected_paths = reactive.Value(sample_paths.copy())
 
     model_01norm = None
     # ==== Load 0-1 Normalization Model ====
@@ -878,7 +885,7 @@ def server(input, output, session):
 
         return results
 
-    def generate_saliency_map(path):
+    def generate_saliency_map(path, method=None):
         """
         Generate a real saliency map using gradient-based method for a Sequential CNN model.
         """
@@ -967,11 +974,42 @@ def server(input, output, session):
                 img_float = img_blurred.astype(np.float32) / 255.0
                 input_tensor = tf.convert_to_tensor(np.expand_dims(img_float, axis=0))
 
-            preds = model(input_tensor)
-            class_idx = tf.argmax(preds[0])
+            if method is None:
+                method = input.prediction_display_choice()
+            preds = model(input_tensor, training=False)
+            class_idx = int(tf.argmax(preds[0]))
+
+            if method == "Grad-CAM":
+                # Use the last convolutional layer and the pre-softmax score.
+                conv = [layer for layer in model.layers
+                        if isinstance(layer, keras.layers.Conv2D)][-1]
+                final_layer = model.layers[-1]
+                grad_model = keras.Model(model.inputs,
+                                         [conv.output, model.layers[-2].output])
+                with tf.GradientTape() as tape:
+                    feature, embedding = grad_model(input_tensor, training=False)
+                    scores = tf.matmul(embedding, final_layer.kernel) + final_layer.bias
+                    score = scores[0, class_idx]
+                grads = tape.gradient(score, feature)
+                if grads is None:
+                    return None
+                weights = tf.reduce_mean(grads, axis=(0, 1, 2))
+                cam = tf.nn.relu(tf.reduce_sum(feature[0] * weights, axis=-1)).numpy()
+                # Keep unaffected areas visible rather than colouring the entire image.
+                if cam.max() > 0:
+                    cam = np.clip(cam / max(np.percentile(cam, 99), 1e-12), 0, 1)
+                cam = cv2.resize(cam, (224, 224))
+                heat = cv2.applyColorMap(np.uint8(cam * 255), cv2.COLORMAP_INFERNO)
+                heat = cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)
+                alpha = (0.65 * cam)[:, :, None]
+                overlay = (img_rgb * (1 - alpha) + heat * alpha).astype(np.uint8)
+                temp_path = Path(session_tmp.name) / f"gradcam_{Path(path).stem}.png"
+                Image.fromarray(overlay).save(temp_path)
+                return str(temp_path)
+
             with tf.GradientTape() as tape:
                 tape.watch(input_tensor)
-                preds = model(input_tensor)
+                preds = model(input_tensor, training=False)
                 loss = preds[:, class_idx]
 
             grads = tape.gradient(loss, input_tensor)
@@ -1036,7 +1074,7 @@ def server(input, output, session):
             table_rows.append(row)
         return pd.DataFrame(table_rows)
 
-    use_default_seg = reactive.Value(DEMO_MODE and bool(sample_paths))
+    use_default_seg = reactive.Value(bool(sample_paths))
 
     @reactive.Effect
     def _observe_load_default_seg():
@@ -1328,7 +1366,14 @@ def server(input, output, session):
         return Image.fromarray(blurred.astype(np.uint8))
 
     def _preprocess_enhancement(img: Image.Image) -> Image.Image:
-        img_np = np.array(img).astype(np.uint8)
+        img_np = np.array(img.convert("RGB")).astype(np.uint8)
+        if not DEMO_MODE:
+            # The report uses CLAHE on LAB luminance for the trained CNN.
+            img_lab = cv2.cvtColor(img_np, cv2.COLOR_RGB2LAB)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            img_lab[:, :, 0] = clahe.apply(img_lab[:, :, 0])
+            return Image.fromarray(cv2.cvtColor(img_lab, cv2.COLOR_LAB2RGB))
+
 
         # Handle grayscale input: convert to RGB so YUV enhancement can be applied
         if len(img_np.shape) == 2 or (len(img_np.shape) == 3 and img_np.shape[2] == 1):
@@ -1469,7 +1514,7 @@ def server(input, output, session):
                 *[
                     ui.tags.div(
                         card,
-                        style="flex: 0 0 calc(20% - 1rem); max-width: calc(20% - 1rem);"
+                        style="flex: 0 0 min(100%, 320px);" if len(preds) == 1 else "flex: 0 0 calc(20% - 1rem); max-width: calc(20% - 1rem);"
                     ) for card in cards
                 ],
                 style="display: flex; flex-wrap: wrap; gap: 1rem; justify-content: flex-start;"
@@ -1501,7 +1546,8 @@ def server(input, output, session):
                 path = pred["path"]
                 sal_path = generate_saliency_map(path)
                 if sal_path and os.path.exists(sal_path):
-                    arcname = f"saliency_{i}_{Path(path).stem}.png"
+                    kind = "gradcam" if input.prediction_display_choice() == "Grad-CAM" else "saliency"
+                    arcname = f"{kind}_{i}_{Path(path).stem}.png"
                     zipf.write(sal_path, arcname=arcname)
         yield buffer.getvalue()
 
@@ -1525,7 +1571,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 0:
             p = paths[0]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1573,7 +1619,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 1:
             p = paths[1]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1621,7 +1667,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 2:
             p = paths[2]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1669,7 +1715,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 3:
             p = paths[3]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1717,7 +1763,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 4:
             p = paths[4]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1765,7 +1811,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 5:
             p = paths[5]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1813,7 +1859,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 6:
             p = paths[6]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1873,7 +1919,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 7:
             p = paths[7]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1933,7 +1979,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 8:
             p = paths[8]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
@@ -1995,7 +2041,7 @@ def server(input, output, session):
         paths = [p["path"] for p in current_predictions()]
         if len(paths) > 9:
             p = paths[9]
-            if input.prediction_display_choice() == "Saliency Map":
+            if input.prediction_display_choice() in ("Saliency Map", "Grad-CAM"):
                 saliency_path = generate_saliency_map(p)
                 if saliency_path:
                     return {"src": saliency_path, "width": "100%", "style": "border-radius:8px; box-shadow:0 2px 8px #ddd; display:block;"}
